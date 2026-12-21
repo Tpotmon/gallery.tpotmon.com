@@ -3,6 +3,7 @@ import { DatabaseManager } from './lib/database';
 export interface GetTweetsConfig {
   mongoConnectionString: string;
   twitterApiKey: string;
+  blipbirdApiKey?: string;
   delayBetweenUsers?: number;
   maxTweetsPerUser?: number;
   onlyStaleProfiles?: boolean;
@@ -34,6 +35,9 @@ export class TweetCollector {
       delayBetweenPages: 500, // 0.5 seconds between pages
       ...config
     };
+    if (config.blipbirdApiKey !== undefined && !config.blipbirdApiKey.trim()) {
+      throw new Error('BLIPBIRD_API_KEY is required for Blipbird search');
+    }
     this.db = new DatabaseManager(config.mongoConnectionString);
   }
 
@@ -195,6 +199,10 @@ export class TweetCollector {
     let allTweets: any[] = [];
     let cursor: string | undefined;
     let pageCount = 0;
+    const blipbird = this.config.blipbirdApiKey;
+    const host = blipbird ? 'https://api.blipbird.com' : 'https://api.twitterapi.io';
+    const seenCursors = new Set<string>();
+    const seenIds = new Set<string>();
     
     console.log(`   └── Fetching tweets with query: ${query}`);
     
@@ -203,7 +211,7 @@ export class TweetCollector {
         pageCount++;
         
         // Build URL with cursor if we have one
-        let url = `https://api.twitterapi.io/twitter/tweet/advanced_search?queryType=Latest&query=${encodeURIComponent(query)}`;
+        let url = `${host}/twitter/tweet/advanced_search?queryType=Latest&query=${encodeURIComponent(query)}`;
         if (cursor) {
           url += `&cursor=${encodeURIComponent(cursor)}`;
         }
@@ -212,8 +220,9 @@ export class TweetCollector {
         
         const response = await fetch(url, {
           method: 'GET',
+          redirect: 'error',
           headers: {
-            'X-API-Key': this.config.twitterApiKey,
+            'X-API-Key': blipbird ?? this.config.twitterApiKey,
             'Content-Type': 'application/json'
           }
         });
@@ -224,18 +233,37 @@ export class TweetCollector {
 
         const data = await response.json();
         
+        if (blipbird && (!Array.isArray(data?.tweets) || data.status === 'error')) {
+          throw new Error('Invalid search response');
+        }
         if (!data.tweets || !Array.isArray(data.tweets)) {
           console.log(`   └── Page ${pageCount}: No tweets found or invalid response format`);
           break;
         }
 
         const tweetsThisPage = data.tweets;
-        allTweets.push(...tweetsThisPage);
+        if (blipbird) {
+          for (const tweet of tweetsThisPage) {
+            if (!tweet?.id || !Number.isFinite(Date.parse(tweet.createdAt))) {
+              throw new Error('Invalid tweet in search results');
+            }
+            if (!seenIds.has(tweet.id)) allTweets.push(tweet);
+            seenIds.add(tweet.id);
+          }
+        } else {
+          allTweets.push(...tweetsThisPage);
+        }
         
         console.log(`   └── Page ${pageCount}: Found ${tweetsThisPage.length} tweets (total: ${allTweets.length})`);
         
         // Check if we have a cursor for the next page
-        cursor = data.cursor;
+        if (blipbird) {
+          cursor = data.has_next_page === true ? data.next_cursor : undefined;
+          if (typeof cursor !== 'string' || !cursor || seenCursors.has(cursor)) break;
+          seenCursors.add(cursor);
+        } else {
+          cursor = data.cursor;
+        }
         if (!cursor || tweetsThisPage.length === 0) {
           console.log(`   └── No more pages available (${cursor ? 'empty page' : 'no cursor'})`);
           break;
@@ -273,9 +301,14 @@ export class TweetCollector {
 export async function runTweetCollection(): Promise<void> {
   console.log('⚙️  Loading tweet collection configuration...');
   
+  const provider = process.env.TWEET_SEARCH_PROVIDER || 'twitterapi';
+  if (provider !== 'twitterapi' && provider !== 'blipbird') {
+    throw new Error('TWEET_SEARCH_PROVIDER must be twitterapi or blipbird');
+  }
   const config: GetTweetsConfig = {
     mongoConnectionString: process.env.MONGODB_CONN || 'mongodb://localhost:27017',
-    twitterApiKey: process.env.TWITTER_API_KEY || '',
+    twitterApiKey: provider === 'twitterapi' ? process.env.TWITTER_API_KEY || '' : '',
+    blipbirdApiKey: provider === 'blipbird' ? process.env.BLIPBIRD_API_KEY?.trim() || '' : undefined,
     delayBetweenUsers: parseInt(process.env.USER_DELAY_MS || '1000', 10),
     maxTweetsPerUser: parseInt(process.env.MAX_TWEETS_PER_USER || '100', 10),
     onlyStaleProfiles: process.env.ONLY_STALE_PROFILES === 'true',
@@ -286,7 +319,7 @@ export async function runTweetCollection(): Promise<void> {
 
   console.log('📋 Tweet collection configuration:');
   console.log(`   └── MongoDB: ${config.mongoConnectionString}`);
-  console.log(`   └── Twitter API Key: ${config.twitterApiKey ? '✅ Set' : '❌ Missing'}`);
+  console.log(`   └── Tweet search provider: ${provider}`);
   console.log(`   └── Delay between users: ${config.delayBetweenUsers}ms`);
   console.log(`   └── Max tweets per user: ${config.maxTweetsPerUser}`);
   console.log(`   └── Max pages per user: ${config.maxPagesPerUser}`);
@@ -296,7 +329,7 @@ export async function runTweetCollection(): Promise<void> {
     console.log(`   └── Stale threshold: ${config.staleHours}h`);
   }
 
-  if (!config.twitterApiKey) {
+  if (provider === 'twitterapi' && !config.twitterApiKey) {
     console.error('❌ TWITTER_API_KEY environment variable is required');
     console.log('💡 Please set your Twitter API key in the .env file');
     throw new Error('TWITTER_API_KEY environment variable is required');
